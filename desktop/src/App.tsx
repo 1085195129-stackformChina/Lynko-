@@ -217,6 +217,9 @@ export default function App() {
   const [link, setLink] = useState<LinkState>({ connected: false });
   const [battery, setBattery] = useState<BatteryState | null>(null);
   const [clipItems, setClipItems] = useState<ClipItem[]>([]);
+  // Status-bar version comes from the build (Cargo.toml), never a literal.
+  const [appVer, setAppVer] = useState("");
+  useEffect(() => { api.invoke<string>("app_version").then(setAppVer).catch(() => {}); }, []);
   const {prefs, updatePrefs} = usePreferences();
   const prefsLangRef = useRef(lang);
   prefsLangRef.current = lang;
@@ -391,7 +394,11 @@ export default function App() {
     // window); mirror toggling needs the live `streaming` flag, which only
     // ScreenView has — re-dispatch as a DOM event it subscribes to.
     api.on<string>("lynko-hotkey", (e) => {
-      if (e.payload === "toggle_mirror") window.dispatchEvent(new Event("lynko-toggle-mirror"));
+      if (e.payload !== "toggle_mirror") return;
+      // Cancelable so ScreenView can claim it; unclaimed means the view is not
+      // mounted (the user is on another tab) — say so instead of doing nothing.
+      const ev = new Event("lynko-toggle-mirror", { cancelable: true });
+      if (window.dispatchEvent(ev)) toast(tr(lang, "desktop", "hotkey_needs_screen"), "info");
     }).then((u) => unsubs.push(u));
 
     api.on<Device[]>("discovery", (e) => setDevices(e.payload)).then((u) => unsubs.push(u));
@@ -547,7 +554,7 @@ export default function App() {
     <div className={link.connected ? "app live" : "app"}>
       <Shell
         view={view} setView={setView}
-        lang={lang} setLang={setLang}
+        lang={lang} setLang={setLang} ver={appVer}
         devices={devices}
         link={link} battery={battery}
         clipItems={clipItems} setClipItems={setClipItems}
@@ -606,10 +613,11 @@ interface ShellProps {
   /** Clear a mirrored notification locally + on the phone (dismiss-sync). */
   dismissNote: (n: NoteItem) => void;
   onboarding: boolean; setOnboarding: (v: boolean) => void;
+  ver: string;
 }
 
 function Shell(props: ShellProps) {
-  const { view, setView, lang, devices, link, battery, connectedDevice, notes, screenFps } = props;
+  const { view, setView, lang, devices, link, battery, connectedDevice, notes, screenFps, ver } = props;
   const T = (k: string) => tr(lang, "desktop", k);
 
   return (
@@ -685,7 +693,7 @@ function Shell(props: ShellProps) {
         {link.connected && link.mirror && screenFps > 0 && (
           <span className="sp">{screenFps}fps</span>
         )}
-        <span className="sp">v0.1.0</span>
+        {ver && <span className="sp">v{ver}</span>}
       </footer>
     </div>
   );
@@ -775,6 +783,15 @@ function DevicesView({ devices, link, toast, lang }: ShellProps) {
   };
 
   const forget = async (d: Device) => {
+    // Destructive and unrecoverable without the phone's PIN — never on one
+    // click. Native dialog, not window.confirm: a webview dialog is not
+    // guaranteed to be shown (and its labels are not ours to localize).
+    const { confirm } = await import("@tauri-apps/plugin-dialog");
+    const ok = await confirm(tr(lang, "desktop", "forget_confirm").replace("{name}", d.name), {
+      title: tr(lang, "desktop", "forget_title"),
+      kind: "warning",
+    });
+    if (!ok) return;
     try {
       await api.invoke("forget_device", { deviceId: d.id });
       toast(tr(lang, "toasts", "forgot").replace("{name}", d.name), "info");
@@ -915,6 +932,13 @@ function ScreenView(props: ShellProps) {
   const [rotated, setRotated] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const [fill,setFill]=useState(false);
+  /* Flipping the phone should stop showing bars: fit for portrait, fill
+     (cover) the moment the stream goes landscape. First frame never counts —
+     it would override the user's own Fit/Fill pick on every reconnect. */
+  const landRef = useRef<boolean|null>(null);
+  /* The frame's own shape, straight from the stream: a rotated phone sends
+     landscape bitmaps, and a hard-coded 9/20 box letterboxed them. */
+  const [dims,setDims]=useState({ w: 9, h: 20 });
   const [onTop,setOnTop]=useState(false);
   /* Samsung Flow parity: the Smart View control bar. DND mutes the phone's
      notification relay, screen capture writes the mirrored frame to disk,
@@ -1022,16 +1046,22 @@ function ScreenView(props: ShellProps) {
     // mirror look delayed while taps felt instant.
     const FRAME_URL = "http://127.0.0.1:7919/frame.jpg";
     let lastSeq = -1;
+    // When the last NEW frame landed. A duplicate answer to a poll during a
+    // live stream is not idle time: backing off 120ms on it cut sampling to
+    // ~8fps whenever a fetch arrived between two phone frames.
+    let lastNew = 0;
     let stop = false;
     const tick = async () => {
       if (stop) return;
       if (!readPreferences().screen) { setTimeout(tick, 250); return; }
+      let painted = false;
       try {
         const r = await fetch(`${FRAME_URL}?t=${Date.now()}`, { cache: "no-store" });
         if (r.ok) {
           const seq = Number(r.headers.get("X-Frame-Seq") ?? "-1");
           if (seq !== lastSeq) {
             lastSeq = seq;
+            lastNew = Date.now();
             const blob = await r.blob();
             // createImageBitmap decodes OFF the main thread and resolves
             // async. createObjectURL + <img>.src made the WebView decode and
@@ -1046,15 +1076,20 @@ function ScreenView(props: ShellProps) {
             }
             const el = paintRef.current;
             if (el) {
+              const land = bmp.width > bmp.height;
+              if (landRef.current !== null && landRef.current !== land) setFill(land);
+              landRef.current = land;
               // Resize only when it actually changes: assigning width/height
               // every frame clears the canvas and reallocates its buffer.
               if (el.width !== bmp.width || el.height !== bmp.height) {
                 el.width = bmp.width;
                 el.height = bmp.height;
                 intrRef.current = { w: bmp.width, h: bmp.height };
+                // rotation changes the bitmap shape: refit the box once
+                setDims({ w: bmp.width, h: bmp.height });
               }
               const ctx = el.getContext("2d");
-              if (ctx) { ctx.drawImage(bmp, 0, 0); bmp.close(); }
+              if (ctx) { ctx.drawImage(bmp, 0, 0); bmp.close(); painted = true; }
             } else {
               bmp.close();
             }
@@ -1066,10 +1101,13 @@ function ScreenView(props: ShellProps) {
           }
         }
       } catch { /* server not up yet */ }
-      // The fetch+decode above is already the rate limiter; the old 16ms
-      // timer on top of it added a full poll period of dead time before the
-      // NEXT request went out.
-      setTimeout(tick, 0);
+      // Pace the poller. `setTimeout(tick, 0)` re-fetched and re-decoded a
+      // full JPEG back-to-back with no gap: sustained load that starves the
+      // WebView2 compositor, and the window repaints blank white. 30fps is
+      // past what the phone sends; idle backs off so a stalled link costs
+      // nothing.
+      const live = Date.now() - lastNew < 1000;
+      setTimeout(tick, painted ? 33 : live ? 16 : 120);
     };
     tick();
     const un2Promise = api.on<LinkState>("link_state", (e) => {
@@ -1077,6 +1115,10 @@ function ScreenView(props: ShellProps) {
         frameArrived.current = false;
         setFrame(null);
         setStreaming(false);
+        // A reconnect may come back in the other orientation; forget the last
+        // shape so the fresh stream is not mistaken for a rotation the user
+        // asked to follow — that would override a manual Fit/Fill pick.
+        landRef.current = null;
       }
     });
     return () => {
@@ -1091,6 +1133,7 @@ function ScreenView(props: ShellProps) {
   const start = async () => {
     try {
       await api.invoke("screen_start");
+      landRef.current = null; // first frame of a new stream never flips Fit/Fill
       // Re-apply the saved quality preset on every fresh capture: the phone
       // resets to its 540p/q65 default on each pipeline build, so a preset
       // chosen last session would otherwise be lost on every start.
@@ -1107,6 +1150,7 @@ function ScreenView(props: ShellProps) {
     try {
       await api.invoke("screen_stop");
       setStreaming(false);
+      landRef.current = null;
       frameArrived.current = false;
       setFrame(null);
       toast(tr(lang, "desktop", "stream_stopped"), "info");
@@ -1118,8 +1162,10 @@ function ScreenView(props: ShellProps) {
   // feature toggle still wins — a hotkey must not bypass what the user
   // switched off in Settings.
   useEffect(() => {
-    const flip = () => {
-      if (!props.prefs.screen) { void start(); return; }
+    const flip = (e: Event) => {
+      e.preventDefault(); // claimed — the shell does not need to explain itself
+      // Screen mirroring switched off in Settings: the hotkey must not start it.
+      if (!props.prefs.screen) { toast(tr(lang, "desktop", "screen_disabled"), "info"); return; }
       if (streaming) void stop(); else void start();
     };
     window.addEventListener("lynko-toggle-mirror", flip);
@@ -1342,6 +1388,12 @@ function ScreenView(props: ShellProps) {
         <div
           className={`screen-canvas interactive${rotated ? " rotated" : ""}`}
           ref={canvasRef}
+          style={{
+            "--ar": `${dims.w} / ${dims.h}`,
+            "--arr": dims.w / dims.h,
+            // Fill crops: the box takes the whole panel instead of the stream's shape.
+            ...(fill ? { width: "100%", height: "100%", aspectRatio: "auto" } : null),
+          } as React.CSSProperties}
           tabIndex={link.connected && streaming ? 0 : -1}
           onPointerDown={onDown}
           onPointerMove={onMove}
@@ -1357,15 +1409,15 @@ function ScreenView(props: ShellProps) {
         >
           {frame || frameArrived.current ? (
             <div className="tap-layer">
-              {/* A canvas has no object-fit: its bitmap stretches to the
-                  element box. contain = keep the intrinsic aspect and fit
-                  inside (max-*); fill = stretch to cover, the old crop. */}
+              {/* A canvas is a replaced element, so object-fit works on it:
+                  contain keeps the intrinsic aspect inside the box, cover
+                  fills the box and crops the overflow (the old "fill"). */}
               <canvas
                 ref={paintRef}
                 className="paint"
                 draggable={false}
                 style={fill
-                  ? { width: "100%", height: "100%" }
+                  ? { width: "100%", height: "100%", objectFit: "cover" }
                   : { maxWidth: "100%", maxHeight: "100%" }}
               />
             </div>
@@ -1442,7 +1494,6 @@ function FilesView(props: ShellProps) {
     <div className="view files-view">
       <header className="files-masthead">
         <div className="files-masthead-copy">
-          <span className="files-kicker" aria-hidden="true"><b>03</b></span>
           <h1>{T("files_title")}</h1>
           <p>{T("files_sub")}</p>
         </div>

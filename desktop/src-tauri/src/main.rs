@@ -280,10 +280,18 @@ fn load_pairs(app: &AppHandle) -> HashMap<String, Device> {
 }
 
 fn save_pairs(app: &AppHandle, paired: &HashMap<String, Device>) {
-    if let Ok(json) = serde_json::to_string_pretty(paired) {
-        let path = pairs_path(app);
-        let _ = std::fs::create_dir_all(path.parent().unwrap());
-        let _ = std::fs::write(path, json);
+    // Surface failures: silently losing the pairings file means the user has to
+    // re-enter the phone PIN and blames the pairing, not the disk.
+    use tauri::Emitter;
+    let path = pairs_path(app);
+    let result = serde_json::to_string_pretty(paired)
+        .map_err(|e| e.to_string())
+        .and_then(|json| {
+            std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+            std::fs::write(&path, json).map_err(|e| e.to_string())
+        });
+    if let Err(e) = result {
+        let _ = app.emit("log", serde_json::json!({ "msg": format!("could not save pairings: {e}") }));
     }
 }
 
@@ -484,9 +492,24 @@ async fn run_link(
     use tauri::{Emitter, Manager};
 
     let url = format!("ws://{}:{}/link", ws_host(&device.address), LINK_PORT);
-    let ws_stream = match tokio_tungstenite::connect_async(&url).await {
-        Ok((s, _)) => s,
-        Err(e) => {
+    // A paired phone that went away keeps a cached address; the OS TCP dial
+    // can hang ~20s and the UI sits on "Connecting…" with no way out. Cap it.
+    let dial = tokio::time::timeout(
+        Duration::from_secs(8),
+        tokio_tungstenite::connect_async(&url),
+    )
+    .await;
+    let ws_stream = match dial {
+        Ok(Ok((s, _))) => s,
+
+        Err(_) => {
+            let _ = app.emit("log", serde_json::json!({ "msg": format!("link timed out: {}", device.address) }));
+            alive.store(false, Ordering::SeqCst);
+            let _ = app.emit("link_state", serde_json::json!({ "connected": false }));
+            spawn_reconnect(app.clone(), device.id.clone(), gen);
+            return;
+        }
+        Ok(Err(e)) => {
             let _ = app.emit("log", serde_json::json!({ "msg": format!("link failed: {e}") }));
             alive.store(false, Ordering::SeqCst);
             let _ = app.emit("link_state", serde_json::json!({ "connected": false }));
@@ -1271,6 +1294,13 @@ fn is_newer(current: &str, candidate: &str) -> bool {
     }
 }
 
+/// Build version from Cargo.toml — the only version the release workflow stamps
+/// for every surface. The status bar used to hardcode v0.1.0 (issue #29, BUG-005).
+#[tauri::command]
+fn app_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
 #[tauri::command]
 fn protocol_info() -> serde_json::Value {
     serde_json::json!({ "protocol_version": PROTOCOL_VERSION, "service_type": SERVICE_TYPE })
@@ -1347,6 +1377,220 @@ fn open_external(url: String) -> Result<(), String> {
     Ok(())
 }
 
+/// `Content-Range: bytes <start>-<end>/<total>` → `(start, end, total)`.
+fn content_range(resp: &reqwest::Response) -> Option<(u64, u64, u64)> {
+    let value = resp.headers().get(reqwest::header::CONTENT_RANGE)?.to_str().ok()?;
+    let (range, total) = value.trim().strip_prefix("bytes")?.trim().split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    Some((
+        start.trim().parse().ok()?,
+        end.trim().parse().ok()?,
+        total.trim().parse().ok()?,
+    ))
+}
+
+/// The asset length alone, from either `bytes 0-99/100` or `bytes */100`.
+fn content_range_total(resp: &reqwest::Response) -> Option<u64> {
+    let value = resp.headers().get(reqwest::header::CONTENT_RANGE)?.to_str().ok()?;
+    value.rsplit('/').next()?.trim().parse().ok()
+}
+
+/// A fresh `.part` per download: two processes updating at once must never
+/// share a file, and bytes left by an earlier asset can never be resumed.
+fn unique_part(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    dir.join(format!("{name}.{}.{nonce}.part", std::process::id()))
+}
+
+/// The asset representation, so a resume can prove the bytes on disk and the
+/// bytes the server is about to send belong to the same release.
+fn asset_validator(resp: &reqwest::Response) -> Option<String> {
+    ["etag", "last-modified"].iter().find_map(|h| {
+        resp.headers()
+            .get(*h)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    })
+}
+
+/// One pass over [download_to]'s URL: resume from whatever bytes this call
+/// already wrote, or start over from zero. Streams into `part`; never renames.
+async fn download_once(
+    client: &reqwest::Client,
+    url: &str,
+    part: &std::path::Path,
+    validator: &mut Option<String>,
+    emit: &(dyn Fn(u64, u64) + Send + Sync),
+) -> Result<u64, String> {
+    use std::io::Write;
+    let have = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+    let mut req = client.get(url);
+    if have > 0 {
+        req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
+        if let Some(v) = validator.as_deref() {
+            req = req.header(reqwest::header::IF_RANGE, v);
+        }
+    }
+    let resp = req.send().await.map_err(|e| format!("Network error: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        // "bytes */N" means the asset ended exactly where our .part does: the
+        // body did arrive, only the connection closing looked like an error.
+        if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && have > 0 {
+            let complete = content_range_total(&resp).is_some_and(|total| total == have);
+            let same = match asset_validator(&resp) {
+                Some(now) => validator.as_deref() == Some(now.as_str()),
+                None => true,
+            };
+            if complete && same {
+                emit(have, have);
+                return Ok(have);
+            }
+            std::fs::remove_file(part).map_err(|e| e.to_string())?;
+            *validator = None;
+            return Err("stale download".into());
+        }
+        return Err(format!("Download failed: HTTP {status}"));
+    }
+    let asset = asset_validator(&resp);
+    let (base, total) = if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        // Only a resume we asked for may answer 206.
+        if have == 0 {
+            return Err("Unexpected partial response".into());
+        }
+        // A 206 carries the asset length in Content-Range; its Content-Length
+        // only covers this response, which may be a subset of what we asked
+        // for (RFC 9110 §15.3.7). Appending a range that starts anywhere other
+        // than `have` would splice unrelated bytes into the installer.
+        let (start, _, total) = content_range(&resp)
+            .ok_or_else(|| "Range response without Content-Range".to_string())?;
+        if start != have || asset != *validator {
+            // The asset or the offset changed under us; drop the prefix and
+            // let the next pass start from zero.
+            std::fs::remove_file(part).map_err(|e| e.to_string())?;
+            *validator = None;
+            return Err(format!("Range started at {start}, expected {have}"));
+        }
+        emit(have, total);
+        (have, total)
+    } else {
+        // A plain 200 must announce the full asset length; guessing it from
+        // whatever arrives would accept a truncated installer.
+        if have > 0 {
+            std::fs::remove_file(part).map_err(|e| e.to_string())?;
+        }
+        *validator = asset;
+        let total = resp
+            .content_length()
+            .filter(|len| *len > 0)
+            .ok_or_else(|| "Download has no length".to_string())?;
+        (0, total)
+    };
+    let mut file = if base > 0 {
+        std::fs::OpenOptions::new().append(true).open(part)
+    } else {
+        std::fs::File::create(part)
+    }
+    .map_err(|e| e.to_string())?;
+    let mut written = 0u64;
+    let mut last = std::time::Instant::now();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("Download interrupted: {e}"))?;
+        // Never write past the length the response announced for itself.
+        let allowed = (total.saturating_sub(base + written)) as usize;
+        let take = chunk.len().min(allowed);
+        file.write_all(&chunk[..take]).map_err(|e| e.to_string())?;
+        written += take as u64;
+        if last.elapsed().as_millis() >= 150 {
+            emit(base + written, total);
+            last = std::time::Instant::now();
+        }
+        if take < chunk.len() {
+            return Err("Response carried more bytes than it declared".into());
+        }
+        // Stop the moment the announced length is satisfied; some proxies keep
+        // the socket open afterwards and the UI used to wait for the timeout.
+        if base + written >= total {
+            break;
+        }
+    }
+    drop(file);
+    emit(base + written, total);
+    // A body shorter than its announced length is a truncation even when the
+    // stream ends without an error.
+    if base + written < total {
+        return Err(format!(
+            "Download stopped at {} of {total} bytes",
+            base + written
+        ));
+    }
+    Ok(total)
+}
+
+/// GitHub's release CDN drops long asset streams mid-body; reqwest surfaces
+/// that as "error decoding response body" with every byte before the drop
+/// lost, and the button stays dead. Resume with `Range` from the bytes already
+/// on disk instead of restarting; three passes ride out a flaky link, all
+/// sharing one deadline so a stalling connect cannot freeze the UI for hours.
+async fn download_to(
+    client: &reqwest::Client,
+    url: &str,
+    part: &std::path::Path,
+    emit: &(dyn Fn(u64, u64) + Send + Sync),
+) -> Result<u64, String> {
+    let mut last = String::new();
+    let mut validator = None;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1800);
+    for attempt in 1..=3u32 {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            last = "Download timed out".into();
+            break;
+        }
+        match tokio::time::timeout(
+            left,
+            download_once(client, url, part, &mut validator, emit),
+        )
+        .await
+        {
+            Ok(Ok(total)) => return Ok(total),
+            Ok(Err(e)) => last = e,
+            Err(_) => last = "Download timed out".into(),
+        }
+        if attempt < 3 {
+            tokio::time::sleep(std::time::Duration::from_millis(500 * attempt as u64)).await;
+        }
+    }
+    // The last pass can consume every byte and still surface a stream error.
+    // Ask the CDN whether the file on disk is already the whole asset before
+    // throwing the work away.
+    if let Ok(meta) = std::fs::metadata(part) {
+        let have = meta.len();
+        if have > 0 && is_complete(client, url, have).await {
+            emit(have, have);
+            return Ok(have);
+        }
+    }
+    // Never leave a half-written installer behind to be opened by accident.
+    std::fs::remove_file(part).ok();
+    Err(last)
+}
+
+/// Only a `416` whose `bytes */N` equals `have` proves the file is whole: a
+/// `206` answering `bytes=have-` is non-empty whenever bytes are missing.
+async fn is_complete(client: &reqwest::Client, url: &str, have: u64) -> bool {
+    let req = client.get(url).header(reqwest::header::RANGE, format!("bytes={have}-"));
+    let Ok(resp) = req.send().await else { return false };
+    if resp.status() != reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+        return false;
+    }
+    content_range_total(&resp).is_some_and(|total| total == have)
+}
+
 /// Fetch the release installer to a temp file, emitting `update_progress`
 /// ({downloaded,total} bytes) as it streams. Returns the local path; the UI
 /// then calls `run_update` so it can show "installing" first.
@@ -1359,33 +1603,253 @@ async fn download_update(app: tauri::AppHandle, url: String) -> Result<String, S
     let name = url.rsplit('/').next().filter(|n| !n.is_empty()).ok_or("bad URL")?;
     let dir = std::env::temp_dir().join("lynko-update");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join(name);
+    // One writer per .part. Two overlapping downloads would interleave writes
+    // into the same file and publish something neither of them finished.
+    static DOWNLOADING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            DOWNLOADING.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    if DOWNLOADING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return Err("A download is already running".into());
+    }
+    let _guard = Guard;
+    // Unique per process and call: another Lynko instance updating at the same
+    // time cannot share (and corrupt) this file, and no stale `.part` from an
+    // earlier asset can ever be resumed.
+    let part = unique_part(&dir, name);
 
     let client = reqwest::Client::builder()
         .user_agent("Lynko-Desktop (https://github.com/ErfanBagheri404/Lynko)")
+        .connect_timeout(std::time::Duration::from_secs(30))
         .timeout(std::time::Duration::from_secs(1800))
+        .read_timeout(std::time::Duration::from_secs(120))
         .build()
         .map_err(|e| e.to_string())?;
-    let resp = client.get(&url).send().await.map_err(|e| format!("Network error: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Download failed: HTTP {}", resp.status()));
+    let emit = |got: u64, total: u64| {
+        let _ = app.emit("update_progress", serde_json::json!({ "downloaded": got, "total": total }));
+    };
+    let total = download_to(&client, &url, &part, &emit).await?;
+    let have = std::fs::metadata(&part).map_err(|e| e.to_string())?.len();
+    if have != total {
+        return Err(format!("Downloaded {have} of {total} bytes"));
     }
-    let total = resp.content_length().unwrap_or(0);
-    let mut file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
-    let mut got: u64 = 0;
-    let mut last = std::time::Instant::now();
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("Download interrupted: {e}"))?;
-        std::io::Write::write_all(&mut file, &chunk).map_err(|e| e.to_string())?;
-        got += chunk.len() as u64;
-        if last.elapsed().as_millis() >= 150 {
-            let _ = app.emit("update_progress", serde_json::json!({ "downloaded": got, "total": total }));
-            last = std::time::Instant::now();
-        }
-    }
-    let _ = app.emit("update_progress", serde_json::json!({ "downloaded": got, "total": total }));
+    let path = dir.join(name);
+    std::fs::remove_file(&path).ok();
+    std::fs::rename(&part, &path).map_err(|e| e.to_string())?;
     Ok(path.to_string_lossy().to_string())
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    /// A fake release asset: the first response lies about Content-Length and
+    /// hangs up a third of the way in, the second honours `Range` with a 206.
+    /// Proves an interrupted stream resumes instead of failing.
+    #[test]
+    fn download_resumes_after_dropped_stream() {
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = data.clone();
+        let saw_range = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw = saw_range.clone();
+        std::thread::spawn(move || {
+            for n in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => head.extend_from_slice(&buf[..k]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).to_string();
+                if n == 0 {
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                        served.len()
+                    );
+                    s.write_all(&served[..100_000]).unwrap();
+                    // Socket closes here, leaving the body short of its
+                    // Content-Length - exactly what reqwest rejects.
+                } else {
+                    // A retry must resume, not silently refetch from zero.
+                    saw.store(
+                        head.to_lowercase().contains("range: bytes=100000-"),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    let start: usize = head
+                        .split("bytes=")
+                        .nth(1)
+                        .unwrap_or("0-")
+                        .split('-')
+                        .next()
+                        .unwrap()
+                        .parse()
+                        .unwrap_or(0);
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\n\r\n",
+                        served.len() - start,
+                        start,
+                        served.len() - 1,
+                        served.len()
+                    );
+                    s.write_all(&served[start..]).unwrap();
+                }
+            }
+        });
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("lynko-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("asset.part");
+        tauri::async_runtime::block_on(download_to(
+            &client,
+            &format!("http://{addr}/asset"),
+            &part,
+            &|_, _| {},
+        ))
+        .unwrap();
+        assert!(
+            saw_range.load(std::sync::atomic::Ordering::SeqCst),
+            "retry refetched from zero instead of sending Range"
+        );
+        assert_eq!(std::fs::read(&part).unwrap(), data);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A proxy that keeps the socket open after the last byte used to leave
+    /// the progress bar at 100% forever; the stream must end on Content-Length.
+    #[test]
+    fn download_stops_on_full_body() {
+        let data: Vec<u8> = (0..50_000u32).map(|i| (i % 251) as u8).collect();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = data.clone();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let mut head = Vec::new();
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(k) => head.extend_from_slice(&buf[..k]),
+                }
+            }
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                served.len()
+            );
+            s.write_all(&served).unwrap();
+            // Hold the connection open instead of closing it.
+            std::thread::sleep(std::time::Duration::from_secs(10));
+        });
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("lynko-test2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("asset.part");
+        let started = std::time::Instant::now();
+        tauri::async_runtime::block_on(download_to(
+            &client,
+            &format!("http://{addr}/asset"),
+            &part,
+            &|_, _| {},
+        ))
+        .unwrap();
+        // The server holds the socket for 10s; anything approaching that means
+        // the stream ran to the timeout instead of stopping on Content-Length.
+        assert!(started.elapsed().as_secs() < 5, "stream never ended");
+        assert_eq!(std::fs::read(&part).unwrap(), data);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An asset with no declared length cannot be trusted: a short body and a
+    /// complete one look identical, so the download is refused instead of
+    /// writing bytes whose end nobody announced.
+    #[test]
+    fn download_without_length_is_rejected() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let mut head = Vec::new();
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => head.extend_from_slice(&buf[..k]),
+                    }
+                }
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+                let _ = s.write_all(&[0u8; 64]);
+            }
+        });
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("lynko-test3-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("asset.part");
+        let err = tauri::async_runtime::block_on(download_to(
+            &client,
+            &format!("http://{addr}/asset"),
+            &part,
+            &|_, _| {},
+        ))
+        .unwrap_err();
+        assert!(err.contains("no length"), "unexpected error: {err}");
+        assert!(!part.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The recovery path after three failed passes only trusts a 416 whose
+    /// `bytes */N` matches the bytes on disk.
+    #[test]
+    fn is_complete_only_accepts_a_matching_416() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for n in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let mut head = Vec::new();
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => head.extend_from_slice(&buf[..k]),
+                    }
+                }
+                let total = if n == 0 { 100 } else { 101 };
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\n\r\n"
+                );
+            }
+        });
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/asset");
+        let ok = tauri::async_runtime::block_on(is_complete(&client, &url, 100));
+        let wrong = tauri::async_runtime::block_on(is_complete(&client, &url, 100));
+        assert!(ok);
+        assert!(!wrong);
+    }
 }
 
 /// Hand the downloaded installer to the OS and quit, so the installer can
@@ -1722,6 +2186,174 @@ fn hello_frame(alias: &str) -> String {
     serde_json::json!({ "t": "hello", "d": { "alias": alias } }).to_string()
 }
 
+// ── window geometry ────────────────────────────────────────────────
+// The 1100x750 default put the status bar under the taskbar on a 1366x768
+// screen and the window forgot its place on every restart (issue #29, BUG-006).
+
+/// Last *normal* rect (physical px) + maximized flag, tracked from window
+/// events so closing while maximized keeps the restore rect.
+static GEOM: std::sync::Mutex<Option<(i32, i32, u32, u32, bool)>> =
+    std::sync::Mutex::new(None);
+
+fn window_state_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+    app.path().app_config_dir().ok().map(|d| d.join("window.json"))
+}
+
+fn track_geometry(win: &tauri::WebviewWindow) {
+    let max = win.is_maximized().unwrap_or(false);
+    let mut g = GEOM.lock().unwrap();
+    let rect = if max {
+        // outer_* is the maximized rect now — keep the last normal one.
+        match *g {
+            Some((x, y, w, h, _)) => (x, y, w, h),
+            None => return,
+        }
+    } else {
+        match (win.outer_position(), win.outer_size()) {
+            (Ok(p), Ok(s)) => (p.x, p.y, s.width, s.height),
+            _ => return,
+        }
+    };
+    *g = Some((rect.0, rect.1, rect.2, rect.3, max));
+}
+
+fn save_window(win: &tauri::WebviewWindow) {
+    let Some(path) = window_state_path(&win.app_handle()) else {
+        return;
+    };
+    let rect = match *GEOM.lock().unwrap() {
+        Some(v) => v,
+        None => match (win.outer_position(), win.outer_size()) {
+            (Ok(p), Ok(s)) => (p.x, p.y, s.width, s.height, win.is_maximized().unwrap_or(false)),
+            _ => return,
+        },
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let body = serde_json::json!({
+        "x": rect.0, "y": rect.1, "w": rect.2, "h": rect.3, "max": rect.4
+    });
+    // Write-then-rename: a crash or a full disk leaves the previous file
+    // intact instead of a truncated one that fails to parse on next start.
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, body.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// Clamp a rect into the monitor's work area (physical px) — the OS already
+/// excludes the taskbar there, so there is no guessed reserve. `saved` None =
+/// default 1100x750 centred. Pure so the fit rules are unit-tested below.
+fn clamp_rect(saved: Option<(i64, i64, i64, i64)>, work: (i32, i32, i32, i32)) -> (i32, i32, u32, u32) {
+    let (mx, my, mw, mh) = (work.0, work.1, work.2.max(1), work.3.max(1));
+    let (min_w, min_h) = (800.min(mw), 560.min(mh));
+    let (sx, sy, sw, sh) = saved.unwrap_or((i64::MIN, i64::MIN, 1100, 750));
+    let w = sw.clamp(min_w as i64, mw as i64) as i32;
+    let h = sh.clamp(min_h as i64, mh as i64) as i32;
+    let cx = if sx == i64::MIN { mx + (mw - w) / 2 } else { sx as i32 };
+    let cy = if sy == i64::MIN { my + (mh - h) / 2 } else { sy as i32 };
+    let x = cx.clamp(mx, (mx + mw - w).max(mx));
+    let y = cy.clamp(my, (my + mh - h).max(my));
+    (x, y, w as u32, h as u32)
+}
+
+fn work_area(m: &tauri::Monitor) -> (i32, i32, i32, i32) {
+    let a = m.work_area();
+    (a.position.x, a.position.y, a.size.width as i32, a.size.height as i32)
+}
+
+/// Overlap of a saved rect with a monitor work area; 0 = different display.
+fn overlap(work: (i32, i32, i32, i32), saved: (i64, i64, i64, i64)) -> i64 {
+    let x0 = (work.0 as i64).max(saved.0);
+    let y0 = (work.1 as i64).max(saved.1);
+    let x1 = (work.0 as i64 + work.2 as i64).min(saved.0 + saved.2);
+    let y1 = (work.1 as i64 + work.3 as i64).min(saved.1 + saved.3);
+    if x1 <= x0 || y1 <= y0 { 0 } else { (x1 - x0) * (y1 - y0) }
+}
+
+/// Restore the saved rect on the monitor it was saved on, clamped into that
+/// monitor's work area (a display may have been unplugged or resized since).
+fn restore_window(win: &tauri::WebviewWindow) {
+    let saved: Option<serde_json::Value> = window_state_path(&win.app_handle())
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let num = |k: &str| saved.as_ref().and_then(|s| s.get(k)).and_then(|v| v.as_i64());
+
+    let saved_rect = match (num("x"), num("y"), num("w"), num("h")) {
+        (Some(x), Some(y), Some(w), Some(h)) => Some((x, y, w, h)),
+        _ => None,
+    };
+    let mons = win.available_monitors().unwrap_or_default();
+    let area = saved_rect
+        .and_then(|r| {
+            mons.iter()
+                .map(|m| (overlap(work_area(m), r), work_area(m)))
+                .max_by_key(|(a, _)| *a)
+                .filter(|(a, _)| *a > 0)
+                .map(|(_, w)| w)
+        })
+        .or_else(|| win.current_monitor().ok().flatten().map(|m| work_area(&m)))
+        .or_else(|| mons.first().map(work_area))
+        .unwrap_or((0, 0, 1280, 720));
+    let (x, y, w, h) = clamp_rect(saved_rect, area);
+    let max = saved.as_ref().and_then(|s| s.get("max")).and_then(|v| v.as_bool()).unwrap_or(false);
+    // Seed the tracker before any event fires: closing a restored-maximized
+    // window must save this normal rect, not the maximized one.
+    *GEOM.lock().unwrap() = Some((x, y, w, h, max));
+    let _ = win.set_size(tauri::PhysicalSize::new(w, h));
+    let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
+    if max {
+        let _ = win.maximize();
+    }
+}
+
+#[cfg(test)]
+mod window_geometry_tests {
+    use super::{clamp_rect, overlap};
+
+    /// 1366x768 laptop, taskbar 80px: the old 750px default ran under it. The
+    /// work area already excludes the taskbar, so the default just fits.
+    #[test]
+    fn default_fits_above_taskbar() {
+        let (x, y, w, h) = clamp_rect(None, (0, 0, 1366, 688));
+        assert_eq!((x, y), (133, 0));
+        assert!(h as i32 <= 688, "status bar under the taskbar: {h}");
+        assert!(x + w as i32 <= 1366);
+    }
+
+    /// A rect saved on a bigger monitor must land fully inside the current one.
+    #[test]
+    fn offscreen_saved_rect_is_pulled_back() {
+        let (x, y, w, h) = clamp_rect(Some((5000, 4000, 2000, 2000)), (0, 0, 1366, 688));
+        assert!(x >= 0 && y >= 0);
+        assert!(x + w as i32 <= 1366 && y + h as i32 <= 688);
+    }
+
+    /// Absurdly small saved size is raised to the usable minimum, never inverted.
+    #[test]
+    fn tiny_saved_rect_is_raised() {
+        let (x, y, w, h) = clamp_rect(Some((100, 100, 300, 300)), (0, 0, 1366, 688));
+        assert_eq!((x, y, w, h), (100, 100, 800, 560));
+    }
+
+    /// A display smaller than the minimum gets the display, not an overflow.
+    #[test]
+    fn small_display_is_not_overflowed() {
+        let (x, y, w, h) = clamp_rect(Some((0, 0, 1100, 750)), (0, 0, 700, 500));
+        assert_eq!((x, y, w, h), (0, 0, 700, 500));
+    }
+
+    /// Second monitor: the saved rect matches that monitor, not (0,0).
+    #[test]
+    fn saved_rect_picks_its_own_monitor() {
+        let left = (0, 0, 1366, 688);
+        let right = (1366, 0, 1920, 1040);
+        assert_eq!(overlap(left, (1500, 100, 900, 600)), 0);
+        assert_eq!(overlap(right, (1500, 100, 900, 600)), 900 * 600);
+    }
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -1741,6 +2373,17 @@ fn main() {
                 latest_frame: Mutex::new(Vec::new()),
                 frame_seq: AtomicU64::new(0),
             });
+            if let Some(win) = app.get_webview_window("main") {
+                restore_window(&win);
+                let w = win.clone();
+                win.on_window_event(move |ev| match ev {
+                    tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+                        track_geometry(&w)
+                    }
+                    tauri::WindowEvent::CloseRequested { .. } => save_window(&w),
+                    _ => {}
+                });
+            }
             start_discovery(handle.clone());
             start_usb_watch(handle.clone());
             start_frame_server(handle.clone());
@@ -1753,11 +2396,43 @@ fn main() {
                     .unwrap()
                     .join("history.json"),
             );
+            // White-window guard. WebView2 can open before the dev server
+            // answers and then sit on about:blank forever — nothing retries
+            // it, so the window stays an empty white rectangle. Re-navigate
+            // until the page is no longer blank.
+            #[cfg(windows)]
+            if let Some(w) = handle.get_webview_window("main") {
+                install_webview_crash_recovery(&w);
+            }
+            if let Some(w) = handle.get_webview_window("main") {
+                let target = app.config().build.dev_url.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..12 {
+                        std::thread::sleep(std::time::Duration::from_millis(1200));
+                        let blank = w
+                            .url()
+                            .map(|u| u.scheme() == "about")
+                            .unwrap_or(true);
+                        if !blank {
+                            return;
+                        }
+                        match &target {
+                            Some(u) => {
+                                let _ = w.navigate(u.clone());
+                            }
+                            None => {
+                                let _ = w.eval("location.reload()");
+                            }
+                        }
+                    }
+                });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             share_receive::answer_share, check_pairing_ready,
             protocol_info,
+            app_version,
             list_devices,
             desktop_name,
             reveal_path,
@@ -1806,6 +2481,29 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Lynko");
+}
+
+/// A WebView2 renderer that dies (OOM under sustained mirror decoding) leaves
+/// a blank white window: the page's own error guards are gone with it, so
+/// nothing in the frontend can react. Reload from the host side instead.
+#[cfg(windows)]
+fn install_webview_crash_recovery(w: &tauri::WebviewWindow) {
+    use webview2_com::ProcessFailedEventHandler;
+    let win = w.clone();
+    let _ = w.with_webview(move |p| {
+        let Ok(webview) = (unsafe { p.controller().CoreWebView2() }) else {
+            return;
+        };
+        let win = win.clone();
+        let handler = ProcessFailedEventHandler::create(Box::new(move |_, _| {
+            let _ = win.reload();
+            Ok(())
+        }));
+        let mut token = 0i64;
+        unsafe {
+            let _ = webview.add_ProcessFailed(&handler, &mut token);
+        }
+    });
 }
 
 #[cfg(test)]
